@@ -204,6 +204,16 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "open", "apps", "risks"):
         sub.add_parser(name)
+    auto_allow = sub.add_parser("auto-allow", help="Configure global external-drive access and selected app-name approvals")
+    auto_sub = auto_allow.add_subparsers(dest="auto_allow_command", required=True)
+    for name in ("status", "history", "open", "disable"):
+        auto_sub.add_parser(name)
+    external_drives = auto_sub.add_parser("external-drives", help="Globally allow removable-volume file access for every app; on by default")
+    external_drives.add_argument("action", choices=("enable", "disable"))
+    enable = auto_sub.add_parser("enable", help="Enable saved names and add any --app-name selections; rules survive new builds")
+    enable.add_argument("--app-name", action="append", default=[], help="Displayed app name, e.g. Virtual Rideout; repeat for more apps")
+    remove = auto_sub.add_parser("remove", help="Remove selected names; disable automatically when the list becomes empty")
+    remove.add_argument("--app-name", action="append", required=True)
     skills = sub.add_parser("skills", help="List, install, or export the AI skill without enabling computer control")
     skill_sub = skills.add_subparsers(dest="skills_command", required=True)
     skill_sub.add_parser("list", help="List detected destinations and their target IDs")
@@ -258,13 +268,16 @@ def main():
         command = args.command
         if command == "skills":
             return skill_command(args)
-        if command not in ("status", "open", "risks"):
+        stopping_auto_allow = command == "auto-allow" and (args.auto_allow_command in ("status", "disable") or (args.auto_allow_command == "external-drives" and args.action == "disable"))
+        if command not in ("status", "open", "risks") and not stopping_auto_allow:
             setup = request({"op": "status"})
             if not setup.get("acknowledgment", {}).get("accepted"):
                 output({"status": "acknowledgment_required", "message": "Open AIPromptBridge and review and acknowledge the risk notice and license first.", "acknowledgment": setup.get("acknowledgment", {})})
                 return 1
             capability = None
             if command in ("press", "accept", "reject") or (command == "demo" and args.demo_command == "press"):
+                capability = "buttons"
+            elif command == "auto-allow" and (args.auto_allow_command == "enable" or (args.auto_allow_command == "external-drives" and args.action == "enable")):
                 capability = "buttons"
             elif command == "fill" or (command == "demo" and args.demo_command == "fill"):
                 capability = "saved_password" if args.saved else "manual_input"
@@ -322,7 +335,13 @@ def main():
             output(result)
             return 0 if result.get("status") in SUCCESS else 1
         payload = {"op": command}
-        if command in ("scan", "watch"):
+        if command == "auto-allow":
+            payload["op"] = "auto-allow." + args.auto_allow_command
+            if args.auto_allow_command in ("enable", "remove"):
+                payload["app_names"] = args.app_name
+            elif args.auto_allow_command == "external-drives":
+                payload["enabled"] = args.action == "enable"
+        elif command in ("scan", "watch"):
             payload["op"] = "scan"
             if args.app:
                 payload["app"] = args.app

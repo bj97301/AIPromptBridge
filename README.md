@@ -93,6 +93,34 @@ Enabling manual input offers to save a password in **macOS Keychain**. Saving is
 
 Saved input is limited to secure fields, and the password is never returned to the CLI. Manage or delete it in **Allowed actions…**. Filling and submitting remain separate actions. [Password and approval details](docs/PASSWORDS.md).
 
+## Auto-allow by app name
+
+**Auto-allow external drive access for all apps** is on by default. It presses Allow on macOS removable-volume file-access requests from any app, including Python, regardless of the selected app-name list. It recognizes the system request text and the unique Allow/Don't Allow controls. Other permission types continue to use app-name rules.
+
+Open **Auto-allow & alert history…** from the menu bar. Choose a running app, enter displayed names one per line, or select an alert and choose **Auto-allow selected app**. Enable the switch to approve recognized positive buttons automatically. Rules use displayed names, so replacing a binary or changing a bundle ID does not change a rule while the name stays the same.
+
+AI agents and scripts can configure the same mode:
+
+```sh
+./aipromptbridge auto-allow external-drives enable   # Global rule, already on by default
+./aipromptbridge auto-allow external-drives disable  # Opt out of the global rule
+./aipromptbridge auto-allow enable --app-name 'Virtual Rideout'
+./aipromptbridge auto-allow enable --app-name 'Another App'  # Adds to the saved list
+./aipromptbridge auto-allow status
+./aipromptbridge auto-allow history
+./aipromptbridge auto-allow open
+./aipromptbridge auto-allow remove --app-name 'Another App'
+./aipromptbridge auto-allow disable
+```
+
+Matching ignores capitalization and surrounding whitespace and otherwise requires the exact name. System-helper prompts match when an English requester phrase explicitly names a selected app, such as **“Virtual Rideout” would like to access the microphone**. Another app mentioning that name in its dialog does not match. An app using the same displayed name does match; this is a convenience rule rather than an identity check.
+
+The mode recognizes Allow, Always Allow, Allow Once, OK, Continue, Yes, Open, and other listed approval labels. It prefers lasting permission when offered. Unknown labels, ambiguous or disabled controls, and dialogs with password or text fields stay manual. It uses the same fresh-dialog revalidation as CLI button presses and does not repeatedly press an unchanged dialog after an attempted action.
+
+The external-drive rule starts on; app-name rules start off. Automatic delivery requires acknowledgment, Accessibility, and allowed prompt buttons. It runs while AIPromptBridge is open; no agent or terminal watcher needs to stay running. **Pause CLI access** and `auto-allow disable` stop both global and app-name approvals. Disabling either rule is available even when paused. Turning the global rule off preserves app-name rules, which may still approve a selected app's drive prompt. New target builds can still trigger macOS permission prompts of their own.
+
+The history records the latest 100 detected alerts and their automatic action results, including alerts left for manual action. It contains visible static text, never field values, stays in memory, and clears when AIPromptBridge quits. Background inspection rotates through running apps; custom or protected prompts may be missing. `delivered` means a button press was accepted, so verify the app's resulting state.
+
 ## Limits and stopping
 
 System alerts and password prompts are supported when macOS exposes their buttons and writable fields through Accessibility. System apps are not excluded. You can enter a password manually or use the app's saved Keychain password in an exposed secure field, then scan again and press the exact confirmation button.

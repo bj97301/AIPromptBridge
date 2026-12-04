@@ -24,6 +24,7 @@ struct DialogTicket {
 
 final class AccessibilityController {
     private var tickets: [String: DialogTicket] = [:]
+    private var historyCursor = 0
 
     func invalidateTickets() { tickets.removeAll() }
 
@@ -34,7 +35,7 @@ final class AccessibilityController {
         return ["status": "ok", "apps": apps]
     }
 
-    func scan(_ request: JSON) -> JSON {
+    func scan(_ request: JSON, processes selected: [NSRunningApplication]? = nil) -> JSON {
         guard AXIsProcessTrusted() else {
             return failure("permission_required", "Enable AIPromptBridge in System Settings > Privacy & Security > Accessibility.", extra: ["permission": "accessibility", "dialogs": []])
         }
@@ -42,12 +43,12 @@ final class AccessibilityController {
         let deadline = min(request["deadline"] as? Double ?? Date().timeIntervalSince1970 + 10, Date().timeIntervalSince1970 + 10)
         let appFilter = request["app"] as? String
         let pidFilter = request["pid"] as? Int32
-        var processes = NSWorkspace.shared.runningApplications.filter {
+        var processes = (selected ?? NSWorkspace.shared.runningApplications).filter {
             !$0.isTerminated && $0.processIdentifier != getpid()
                 && (appFilter == nil || $0.bundleIdentifier == appFilter)
                 && (pidFilter == nil || $0.processIdentifier == pidFilter)
         }
-        processes.sort { ($0.isActive ? 0 : 1, $0.processIdentifier) < ($1.isActive ? 0 : 1, $1.processIdentifier) }
+        if selected == nil { processes.sort { ($0.isActive ? 0 : 1, $0.processIdentifier) < ($1.isActive ? 0 : 1, $1.processIdentifier) } }
         var dialogs: [JSON] = []
         var coverage: [JSON] = []
         for process in processes {
@@ -91,6 +92,31 @@ final class AccessibilityController {
         }
         return ["status": "ok", "dialogs": dialogs, "coverage": coverage,
                 "complete": false, "note": "Lists exposed dialogs and sheets. Custom or protected prompts may be missing. Use capture for visual inspection."]
+    }
+
+    func scanForAutoAllow(_ policy: AutoAllowPolicy) -> JSON {
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.processIdentifier != getpid() }
+            .sorted { $0.processIdentifier < $1.processIdentifier }
+        // Rotate background inspection so a slow app cannot starve alert history.
+        var background: [NSRunningApplication] = []
+        if !running.isEmpty {
+            for offset in 0..<min(4, running.count) { background.append(running[(historyCursor + offset) % running.count]) }
+            historyCursor = (historyCursor + 1) % running.count
+        }
+        let priority = running.filter { $0.isActive || policy.matchesOwner($0.localizedName ?? "") || AutoAllowPolicy.systemHelpers.contains($0.bundleIdentifier ?? "") }
+            .sorted { (policy.matchesOwner($0.localizedName ?? "") ? 0 : 1, $0.processIdentifier) < (policy.matchesOwner($1.localizedName ?? "") ? 0 : 1, $1.processIdentifier) }
+        var batch = Array(background.prefix(1))
+        for app in priority + Array(background.dropFirst()) where !batch.contains(where: { $0.processIdentifier == app.processIdentifier }) { batch.append(app) }
+        var snapshot = scan(["deadline": Date().timeIntervalSince1970 + 1.5], processes: batch)
+        snapshot["running_pids"] = running.map { $0.processIdentifier }
+        snapshot["dialogs"] = (snapshot["dialogs"] as? [JSON] ?? []).map { dialog -> JSON in
+            var item = dialog
+            if let id = dialog["id"] as? String, let state = tickets[id]?.state {
+                item["auto_allow_key"] = "\(state.process.processIdentifier):\(CFHash(state.root)):\(state.fingerprint)"
+            }
+            return item
+        }
+        return snapshot
     }
 
     private func findDialogs(_ node: AXUIElement, owner: String?, depth: Int, budget: inout Int, visited: inout Set<CFHashCode>, deadline: Double, roots: inout [AXUIElement]) {
