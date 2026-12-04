@@ -4,14 +4,24 @@ import Foundation
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let server = LocalServer()
-    let accessibility = AccessibilityController()
+    let accessibility = AccessibilityExecutor(label: "io.github.bj97301.aipromptbridge.manual-ax")
+    let automaticAccessibility = AccessibilityExecutor(label: "io.github.bj97301.aipromptbridge.automatic-ax")
+    let manualEpoch = RequestEpoch()
+    let automaticEpoch = RequestEpoch()
+    private var automaticAuthorization: Data?
     let capture = ScreenCapture()
     let consent = ConsentPolicy()
     let policy = OperationPolicy()
     let autoAllowPolicy = AutoAllowPolicy()
     lazy var autoAllow = AutoAllowController(policy: autoAllowPolicy,
-        scan: { [unowned self] in accessibility.scanForAutoAllow(autoAllowPolicy) },
-        press: { [unowned self] request, reply in handle(request, reply: reply) },
+        scanAsync: { [unowned self] reply in automaticAccessibility.scanForAutoAllow(appNames: autoAllowPolicy.appNames, reply: reply) },
+        press: { [unowned self] request, reply in
+            refreshAuthorization()
+            guard consent.isAccepted, policy.denial(for: request) == nil, passwordRequests.pending == nil else {
+                reply(failure("operation_not_allowed", "Automatic approval is no longer authorized.")); return
+            }
+            automaticAccessibility.press(request, permitted: automaticEpoch.permit(), reply: reply)
+        },
         canRun: { [unowned self] in consent.isAccepted && policy.allows(.buttons) && AXIsProcessTrusted() && passwordRequests.pending == nil },
         canObserve: { [unowned self] in consent.isAccepted && AXIsProcessTrusted() })
     var autoAllowWindow: AutoAllowWindowController?
@@ -44,10 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         buildMenu()
         buildWindow()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.autoAllow.tick()
+        timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refresh()
+            self?.autoAllow.tick()
         }
+        RunLoop.main.add(timer!, forMode: .common)
         if !CommandLine.arguments.contains("--background") { showWindow() }
     }
 
@@ -269,17 +280,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refresh() {
+        refreshAuthorization()
         permissionLabel?.stringValue = "Accessibility: \(AXIsProcessTrusted() ? "enabled" : "needs setup")     Screen Recording: \(CGPreflightScreenCaptureAccess() ? "enabled" : "optional, not enabled")"
         passwordRequests.expire()
         if passwordRequests.pending == nil { passwordApproval?.dismiss(); passwordApproval = nil }
         if autoAllowWindow?.window?.isVisible == true { autoAllowWindow?.refresh() }
     }
 
+    func refreshAuthorization() {
+        let state: JSON = ["consent": consent.isAccepted, "buttons": policy.allows(.buttons),
+                           "pending_password": passwordRequests.pending != nil, "rules": autoAllowPolicy.status]
+        let snapshot = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+        if snapshot != automaticAuthorization {
+            automaticEpoch.invalidate()
+            automaticAuthorization = snapshot
+        }
+    }
+
     func accessChanged() {
+        manualEpoch.invalidate(); automaticEpoch.invalidate()
         policy.invalidate()
         passwordRequests.invalidate()
         passwordApproval?.dismiss(); passwordApproval = nil
-        accessibility.invalidateTickets(); demoID = nil
+        accessibility.invalidateTickets(); automaticAccessibility.invalidateTickets(); demoID = nil
         refresh()
     }
 
@@ -419,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func fill(_ request: JSON) -> JSON {
         do {
-            let target = try request["op"] as? String == "demo.fill" ? prepareDemoInput(request) : accessibility.preparePasswordInput(request)
+            let target = try prepareDemoInput(request)
             let result = passwordRequests.start(request, target: target)
             if result["status"] as? String == "approval_required", let pending = passwordRequests.pending {
                 passwordApproval = PasswordApprovalController(request: pending) { [weak self] allow in
@@ -431,6 +454,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return result
         } catch let error as BridgeInputError { return error.response }
         catch { return failure("invalid_request", "The password request could not be prepared.") }
+    }
+
+    func fillExternal(_ request: JSON, reply: @escaping (JSON) -> Void) {
+        let permitted = manualEpoch.permit()
+        accessibility.prepareInput(request, permitted: permitted) { [weak self] result in
+            guard let self else { return }
+            guard permitted(), consent.isAccepted, policy.denial(for: request) == nil else {
+                reply(failure("operation_not_allowed", "Input authorization changed.")); return
+            }
+            switch result {
+            case .failure(let error as BridgeInputError): reply(error.response)
+            case .failure: reply(failure("invalid_request", "The password request could not be prepared."))
+            case .success(let target):
+                let response = passwordRequests.start(request, target: target)
+                refreshAuthorization()
+                if response["status"] as? String == "approval_required", let pending = passwordRequests.pending {
+                    passwordApproval = PasswordApprovalController(request: pending) { [weak self] allow in
+                        self?.passwordRequests.decide(pending.id, allow: allow)
+                    }
+                    passwordApproval?.showWindow(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                reply(response)
+            }
+        }
     }
 
     var savedPasswordStatus: JSON {
@@ -462,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let installer = SkillInstaller(payload: resources.appendingPathComponent("aipromptbridge-skill"), app: Bundle.main.bundleURL)
             reply(SkillCommands(installer: installer).handle(request))
-        case "apps": reply(accessibility.apps())
+        case "apps": accessibility.apps(reply: reply)
         case "auto-allow.status": reply(["status": "ok", "auto_allow": autoAllow.status])
         case "auto-allow.history": reply(["status": "ok", "alerts": autoAllow.history])
         case "auto-allow.open": showAutoAllow(); reply(["status": "ok"])
@@ -496,9 +544,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { autoAllowPolicy.configure(enabled: op == "auto-allow.enable" || autoAllowPolicy.enabled, appNames: configured) }
             refresh()
             reply(["status": "ok", "auto_allow": autoAllow.status])
-        case "scan": reply(accessibility.scan(request))
-        case "press": accessibility.act(request, reply: reply)
-        case "fill", "demo.fill": reply(fill(request))
+        case "scan": accessibility.scan(request, reply: reply)
+        case "press": accessibility.press(request, permitted: manualEpoch.permit(), reply: reply)
+        case "fill": fillExternal(request, reply: reply)
+        case "demo.fill": reply(fill(request)); refreshAuthorization()
         case "capture": capture.capture(request, reply: reply)
         case "ocr": capture.ocr(request, reply: reply)
         case "demo.show": reply(showDemo(password: request["password"] as? Bool ?? true))

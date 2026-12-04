@@ -156,24 +156,47 @@ final class AutoAllowPolicy {
 /// A bounded poller. Injection keeps scheduling and replay behavior testable without AX.
 final class AutoAllowController {
     let policy: AutoAllowPolicy
-    private let scan: () -> [String: Any]
+    private let scan: (@escaping ([String: Any]) -> Void) -> Void
     private let press: ([String: Any], @escaping ([String: Any]) -> Void) -> Void
     private let canRun: () -> Bool
     private let canObserve: () -> Bool
     private var attempted: [String: Int] = [:]
     private var events: [String: (id: String, pid: Int)] = [:]
     private var busy = false
+    private var scanning = false
+    private var scanStarted: Date?
+    private var lastScanFinished: Date?
+    private var lastScanDuration: Double?
     private(set) var history: [[String: Any]] = []
 
     init(policy: AutoAllowPolicy, scan: @escaping () -> [String: Any],
          press: @escaping ([String: Any], @escaping ([String: Any]) -> Void) -> Void,
          canRun: @escaping () -> Bool, canObserve: @escaping () -> Bool) {
-        self.policy = policy; self.scan = scan; self.press = press; self.canRun = canRun; self.canObserve = canObserve
+        self.policy = policy; self.scan = { reply in reply(scan()) }; self.press = press; self.canRun = canRun; self.canObserve = canObserve
+    }
+
+    init(policy: AutoAllowPolicy, scanAsync: @escaping (@escaping ([String: Any]) -> Void) -> Void,
+         press: @escaping ([String: Any], @escaping ([String: Any]) -> Void) -> Void,
+         canRun: @escaping () -> Bool, canObserve: @escaping () -> Bool) {
+        self.policy = policy; self.scan = scanAsync; self.press = press; self.canRun = canRun; self.canObserve = canObserve
     }
 
     func tick() {
         guard !busy, canObserve() else { return }
-        let snapshot = scan()
+        busy = true; scanning = true; scanStarted = Date()
+        scan { [weak self] snapshot in
+            guard let self else { return }
+            self.scanning = false
+            self.lastScanFinished = Date()
+            self.lastScanDuration = self.scanStarted.map { Date().timeIntervalSince($0) }
+            self.busy = false
+            // Consent and rules may have changed while a slow app was scanned.
+            guard self.canObserve() else { return }
+            self.consume(snapshot)
+        }
+    }
+
+    private func consume(_ snapshot: [String: Any]) {
         guard snapshot["status"] as? String == "ok" else { return }
         let dialogs = snapshot["dialogs"] as? [[String: Any]] ?? []
         let visible = Set(dialogs.compactMap { $0["auto_allow_key"] as? String })
@@ -233,6 +256,10 @@ final class AutoAllowController {
         result["active"] = policy.hasActiveRules && canRun()
         result["external_drives_active"] = policy.externalDrivesEnabled && canRun()
         result["recent_actions"] = history
+        result["scanning"] = scanning
+        result["scan_wait_seconds"] = scanning ? scanStarted.map { Date().timeIntervalSince($0) } ?? 0 : 0
+        if let lastScanFinished { result["last_scan_finished_at"] = lastScanFinished.timeIntervalSince1970 }
+        if let lastScanDuration { result["last_scan_duration_seconds"] = lastScanDuration }
         return result
     }
 }

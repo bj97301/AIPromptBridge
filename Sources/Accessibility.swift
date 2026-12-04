@@ -25,6 +25,10 @@ struct DialogTicket {
 final class AccessibilityController {
     private var tickets: [String: DialogTicket] = [:]
     private var historyCursor = 0
+    private var cooldowns: [pid_t: Date] = [:]
+    private let callbackQueue: DispatchQueue
+
+    init(callbackQueue: DispatchQueue = .main) { self.callbackQueue = callbackQueue }
 
     func invalidateTickets() { tickets.removeAll() }
 
@@ -56,35 +60,47 @@ final class AccessibilityController {
                 coverage.append(["pid": process.processIdentifier, "status": "time_budget_exhausted"])
                 break
             }
-            let app = AXUIElementCreateApplication(process.processIdentifier)
-            AXUIElementSetMessagingTimeout(app, 0.20)
-            var rawWindows: CFTypeRef?
-            let result = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &rawWindows)
-            guard result == .success else {
-                coverage.append(["pid": process.processIdentifier, "bundle_id": process.bundleIdentifier ?? "", "status": "unavailable", "ax_error": result.rawValue])
+            if let until = cooldowns[process.processIdentifier], until > Date() {
+                coverage.append(["pid": process.processIdentifier, "status": "cooldown"])
                 continue
             }
-            var windows = rawWindows as? [AXUIElement] ?? []
-            if let focused = axElement(app, kAXFocusedWindowAttribute), !windows.contains(where: { CFEqual($0, focused) }) { windows.append(focused) }
-            var roots: [AXUIElement] = []
-            var budget = 1000
-            var visited = Set<CFHashCode>()
-            for window in windows {
-                findDialogs(window, owner: process.bundleIdentifier, depth: 0, budget: &budget, visited: &visited, deadline: deadline, roots: &roots)
+            let processDeadline = min(deadline, Date().timeIntervalSince1970 + (selected == nil ? 1.5 : 0.6))
+            let context = AXCallContext(deadline: processDeadline)
+            context.run {
+                let app = AXUIElementCreateApplication(process.processIdentifier)
+                var rawWindows: CFTypeRef?
+                let result = axCopyValue(app, kAXWindowsAttribute, &rawWindows)
+                guard result == .success else {
+                    coverage.append(["pid": process.processIdentifier, "bundle_id": process.bundleIdentifier ?? "", "status": "unavailable", "ax_error": result.rawValue])
+                    return
+                }
+                var windows = rawWindows as? [AXUIElement] ?? []
+                if let focused = axElement(app, kAXFocusedWindowAttribute), !windows.contains(where: { CFEqual($0, focused) }) { windows.append(focused) }
+                var roots: [AXUIElement] = []
+                var budget = 1000
+                var visited = Set<CFHashCode>()
+                for window in windows {
+                    findDialogs(window, owner: process.bundleIdentifier, depth: 0, budget: &budget, visited: &visited, deadline: processDeadline, roots: &roots)
+                }
+                for root in roots {
+                    if Date().timeIntervalSince1970 >= processDeadline { break }
+                    guard let state = describe(root, process: process, deadline: processDeadline) else { continue }
+                    let id = UUID().uuidString.lowercased()
+                    let expiration = Date().addingTimeInterval(60)
+                    tickets[id] = DialogTicket(state: state, expires: expiration)
+                    var item = state.data
+                    item["id"] = id
+                    item["expires_at"] = expiration.timeIntervalSince1970
+                    dialogs.append(item)
+                }
+                coverage.append(["pid": process.processIdentifier, "bundle_id": process.bundleIdentifier ?? "", "status": budget <= 0 || context.interrupted || Date().timeIntervalSince1970 >= processDeadline ? "partial" : "inspected", "windows": windows.count])
             }
-            for root in roots {
-                if Date().timeIntervalSince1970 >= deadline { break }
-                guard let state = describe(root, process: process, deadline: deadline) else { continue }
-                let id = UUID().uuidString.lowercased()
-                let expiration = Date().addingTimeInterval(60)
-                tickets[id] = DialogTicket(state: state, expires: expiration)
-                var item = state.data
-                item["id"] = id
-                item["expires_at"] = expiration.timeIntervalSince1970
-                dialogs.append(item)
+            if context.interrupted || Date().timeIntervalSince1970 >= processDeadline {
+                cooldowns[process.processIdentifier] = Date().addingTimeInterval(2)
             }
-            coverage.append(["pid": process.processIdentifier, "bundle_id": process.bundleIdentifier ?? "", "status": budget <= 0 || Date().timeIntervalSince1970 >= deadline ? "partial" : "inspected", "windows": windows.count])
         }
+        let runningPIDs = Set(processes.map { $0.processIdentifier })
+        cooldowns = cooldowns.filter { runningPIDs.contains($0.key) && $0.value > Date() }
         // Bound retained AX references when watch mode runs for a long time.
         if tickets.count > 1000 {
             let newest = tickets.sorted { $0.value.expires > $1.value.expires }.prefix(1000)
@@ -94,20 +110,34 @@ final class AccessibilityController {
                 "complete": false, "note": "Lists exposed dialogs and sheets. Custom or protected prompts may be missing. Use capture for visual inspection."]
     }
 
-    func scanForAutoAllow(_ policy: AutoAllowPolicy) -> JSON {
+    func scanForAutoAllow(appNames: [String]) -> JSON {
         let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.processIdentifier != getpid() }
             .sorted { $0.processIdentifier < $1.processIdentifier }
         // Rotate background inspection so a slow app cannot starve alert history.
         var background: [NSRunningApplication] = []
         if !running.isEmpty {
             for offset in 0..<min(4, running.count) { background.append(running[(historyCursor + offset) % running.count]) }
-            historyCursor = (historyCursor + 1) % running.count
         }
-        let priority = running.filter { $0.isActive || policy.matchesOwner($0.localizedName ?? "") || AutoAllowPolicy.systemHelpers.contains($0.bundleIdentifier ?? "") }
-            .sorted { (policy.matchesOwner($0.localizedName ?? "") ? 0 : 1, $0.processIdentifier) < (policy.matchesOwner($1.localizedName ?? "") ? 0 : 1, $1.processIdentifier) }
-        var batch = Array(background.prefix(1))
-        for app in priority + Array(background.dropFirst()) where !batch.contains(where: { $0.processIdentifier == app.processIdentifier }) { batch.append(app) }
-        var snapshot = scan(["deadline": Date().timeIntervalSince1970 + 1.5], processes: batch)
+        let names = Set(appNames.map { AutoAllowPolicy.normalized($0) })
+        func rank(_ app: NSRunningApplication) -> Int {
+            if app.bundleIdentifier == "com.apple.UserNotificationCenter" { return 0 }
+            if AutoAllowPolicy.systemHelpers.contains(app.bundleIdentifier ?? "") { return 1 }
+            if names.contains(AutoAllowPolicy.normalized(app.localizedName ?? "")) { return 2 }
+            return 3
+        }
+        let priority = running.filter { rank($0) < 3 || $0.isActive }
+            .sorted { (rank($0), $0.processIdentifier) < (rank($1), $1.processIdentifier) }
+        var batch: [NSRunningApplication] = []
+        for app in priority + background where !batch.contains(where: { $0.processIdentifier == app.processIdentifier }) { batch.append(app) }
+        var snapshot = scan(["deadline": Date().timeIntervalSince1970 + 2], processes: batch)
+        // Advance past the background apps actually attempted, rather than
+        // rescanning three out of four on every tick. If the budget ran out,
+        // leave the next uninspected app first in line.
+        let attempted = Set((snapshot["coverage"] as? [JSON] ?? []).filter {
+            $0["status"] as? String != "time_budget_exhausted"
+        }.compactMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let advanced = background.prefix { attempted.contains($0.processIdentifier) }.count
+        if !running.isEmpty { historyCursor = (historyCursor + max(1, advanced)) % running.count }
         snapshot["running_pids"] = running.map { $0.processIdentifier }
         snapshot["dialogs"] = (snapshot["dialogs"] as? [JSON] ?? []).map { dialog -> JSON in
             var item = dialog
@@ -120,7 +150,7 @@ final class AccessibilityController {
     }
 
     private func findDialogs(_ node: AXUIElement, owner: String?, depth: Int, budget: inout Int, visited: inout Set<CFHashCode>, deadline: Double, roots: inout [AXUIElement]) {
-        guard depth <= 9, budget > 0, Date().timeIntervalSince1970 < deadline else { return }
+        guard depth <= 9, budget > 0, Date().timeIntervalSince1970 < deadline, AXCallContext.current?.interrupted != true else { return }
         guard visited.insert(CFHash(node)).inserted else { return }
         budget -= 1
         let role = axString(node, kAXRoleAttribute)
@@ -145,13 +175,13 @@ final class AccessibilityController {
         var budget = 500
         var visited = Set<CFHashCode>()
         func walk(_ node: AXUIElement, depth: Int) {
-            guard depth <= 15, budget > 0, Date().timeIntervalSince1970 < deadline, visited.insert(CFHash(node)).inserted else { return }
+            guard depth <= 15, budget > 0, Date().timeIntervalSince1970 < deadline, AXCallContext.current?.interrupted != true, visited.insert(CFHash(node)).inserted else { return }
             budget -= 1
             nodes.append(node)
             for child in axElements(node, kAXChildrenAttribute) { walk(child, depth: depth + 1) }
         }
         walk(root, depth: 0)
-        guard budget > 0, Date().timeIntervalSince1970 < deadline else { return nil }
+        guard budget > 0, Date().timeIntervalSince1970 < deadline, AXCallContext.current?.interrupted != true else { return nil }
         let defaultButton = axElement(root, kAXDefaultButtonAttribute)
         let cancelButton = axElement(root, kAXCancelButtonAttribute)
         var texts: [String] = []
@@ -189,7 +219,8 @@ final class AccessibilityController {
         let stable: JSON = ["title": axString(root, kAXTitleAttribute), "text": texts,
                             "role": axString(root, kAXRoleAttribute), "subrole": axString(root, kAXSubroleAttribute),
                             "buttons": buttons.map { $0.data }, "fields": fields.map { $0.data }]
-        guard let encoded = try? JSONSerialization.data(withJSONObject: stable, options: [.sortedKeys]) else { return nil }
+        guard AXCallContext.current?.interrupted != true, Date().timeIntervalSince1970 < deadline,
+              let encoded = try? JSONSerialization.data(withJSONObject: stable, options: [.sortedKeys]) else { return nil }
         let fingerprint = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         var data = stable
         data["pid"] = process.processIdentifier
@@ -198,6 +229,7 @@ final class AccessibilityController {
         data["frame"] = axFrame(root)
         data["source"] = "accessibility"
         data["fingerprint"] = fingerprint
+        guard AXCallContext.current?.interrupted != true else { return nil }
         return DialogState(root: root, process: process, fingerprint: fingerprint, data: data, buttons: buttons, fields: fields)
     }
 
@@ -211,7 +243,7 @@ final class AccessibilityController {
         var windows = axElements(app, kAXWindowsAttribute)
         if let focused = axElement(app, kAXFocusedWindowAttribute), !windows.contains(where: { CFEqual($0, focused) }) { windows.append(focused) }
         for window in windows { findDialogs(window, owner: state.process.bundleIdentifier, depth: 0, budget: &budget, visited: &visited, deadline: deadline, roots: &roots) }
-        return roots.contains { CFEqual($0, state.root) }
+        return AXCallContext.current?.interrupted != true && roots.contains { CFEqual($0, state.root) }
     }
 
     func preparePasswordInput(_ request: JSON) throws -> PreparedPasswordInput {
@@ -253,6 +285,7 @@ final class AccessibilityController {
         }, apply: { secret in
             do {
                 let current = try getField()
+                guard AXCallContext.prepare(current.element, timeout: 1) else { return failure("expired", "Input deadline or authorization changed.") }
                 let error = AXUIElementSetAttributeValue(current.element, kAXValueAttribute as CFString, secret as CFString)
                 if error != .success { return axError(error) }
                 return ["status": "delivered", "operation": "fill", "secret_returned": false,
@@ -285,17 +318,21 @@ final class AccessibilityController {
         guard button.data["enabled"] as? Bool == true, button.data["press_supported"] as? Bool == true else {
             reply(failure("user_interaction_required", "The button is disabled or does not expose AXPress.")); return
         }
+        guard AXCallContext.prepare(button.element, timeout: 1) else { reply(failure("expired", "Button deadline or authorization changed.")); return }
         let error = AXUIElementPerformAction(button.element, kAXPressAction as CFString)
         if error != .success { reply(axError(error)); return }
         // A successful AXPress is delivery, not proof that an operation completed.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
+        callbackQueue.asyncAfter(deadline: .now() + 0.4) { [self] in
             let checkDeadline = Date().timeIntervalSince1970 + 2
-            let stillPresent = live(current, deadline: checkDeadline)
-            let updated = stillPresent ? describe(current.root, process: current.process, deadline: checkDeadline) : nil
-            let changed = updated.map { $0.fingerprint != current.fingerprint } ?? false
-            reply(["status": "delivered", "operation": "press", "button": label,
-                   "observed": !stillPresent ? "dialog_no_longer_found" : changed ? "dialog_changed" : "dialog_still_present",
-                   "message": "AXPress was accepted. Verify the target app's resulting state before assuming success."])
+            let context = AXCallContext(deadline: checkDeadline)
+            context.run {
+                let stillPresent = live(current, deadline: checkDeadline)
+                let updated = stillPresent ? describe(current.root, process: current.process, deadline: checkDeadline) : nil
+                let changed = updated.map { $0.fingerprint != current.fingerprint } ?? false
+                reply(["status": "delivered", "operation": "press", "button": label,
+                       "observed": context.interrupted ? "unverified" : !stillPresent ? "dialog_no_longer_found" : changed ? "dialog_changed" : "dialog_still_present",
+                       "message": "AXPress was accepted. Verify the target app's resulting state before assuming success."])
+            }
         }
     }
 }

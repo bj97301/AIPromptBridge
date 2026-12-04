@@ -5,8 +5,7 @@ final class AutoAllowFixture: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "Auto-allow fixture"
-        window.center(); window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        window.center(); window.orderBack(nil)
         let alert = NSAlert()
         alert.messageText = "AIPromptBridge auto-allow test"
         alert.informativeText = "Harmless fixture. This changes no permissions or settings."
@@ -30,5 +29,5 @@ final class AutoAllowFixture: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = AutoAllowFixture()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.run()

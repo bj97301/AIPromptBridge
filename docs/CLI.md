@@ -57,3 +57,7 @@ The **external-drive** rule is enabled by default and approves macOS removable-v
 `auto-allow history` returns the latest 100 detected alerts and action results, held in memory until the app quits. Editable field contents are never recorded. `auto-allow open` shows the running-app picker, editable names, and alert history.
 
 The app polls while running, selects recognized approval buttons, and revalidates each live dialog before pressing. Password/text forms, unknown labels, and ambiguous controls stay manual. System-helper prompts require explicit English requester text. The external-drive sentence matches globally; other prompts require the selected app name. Name rules also match another app with the same displayed name. [Mode details](../README.md#auto-allow-by-app-name).
+
+### Scan responsiveness
+
+`status.auto_allow` includes `scanning`, `scan_wait_seconds`, `last_scan_finished_at`, and `last_scan_duration_seconds`. A long scan wait means discovery has not returned; an active rule is not proof that a prompt was inspected or approved. Scan coverage may report `partial`, `unavailable`, or `cooldown`. Do not treat these as proof that a dialog closed or retry an uncertain button action.

@@ -42,6 +42,8 @@ jobs:
         run: python3 tests/test_passwords.py
       - name: Test auto-allow name rules, alert history, and CLI
         run: python3 tests/test_auto_allow.py
+      - name: Test AX deadlines and queued authorization cancellation
+        run: python3 tests/test_ax_execution.py
       - name: Test native auto-allow picker and history window
         run: python3 tests/test_auto_allow_window.py
       - name: Test Finder stored-password flow without credential access

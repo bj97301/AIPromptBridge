@@ -121,6 +121,14 @@ The external-drive rule starts on; app-name rules start off. Automatic delivery 
 
 The history records the latest 100 detected alerts and their automatic action results, including alerts left for manual action. It contains visible static text, never field values, stays in memory, and clears when AIPromptBridge quits. Background inspection rotates through running apps; custom or protected prompts may be missing. `delivered` means a button press was accepted, so verify the app's resulting state.
 
+## Slow or unresponsive apps
+
+Automatic approvals and manual scans use separate background accessibility queues. A manual desktop scan cannot hold up automatic approvals or the app's status and disable commands. System permission helpers are inspected before unrelated apps.
+
+Reads of every accessibility object, including child buttons and text, get a timeout of at most 150 ms, bounded by the remaining scan budget. Button delivery and field writes allow up to one second for the target's action handler to return. Automatic scans allow at most 600 ms per app and briefly skip timed-out apps. Incomplete reads never produce actionable dialog tickets. Polls do not overlap, and changing permissions or rules cancels queued actions before delivery. Status includes the current scan wait and the last scan duration.
+
+These limits reduce delays when apps are busy. They cannot press a button while WindowServer or the permission dialog itself is completely deadlocked. Timed-out button delivery stays unverified and is not automatically retried.
+
 ## Limits and stopping
 
 System alerts and password prompts are supported when macOS exposes their buttons and writable fields through Accessibility. System apps are not excluded. You can enter a password manually or use the app's saved Keychain password in an exposed secure field, then scan again and press the exact confirmation button.

@@ -7,8 +7,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "AIPromptBridge AX fixture"
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        window.orderBack(nil)
         let alert = NSAlert()
         alert.messageText = "AIPromptBridge external test"
         alert.informativeText = "This separate app accepts only a dummy test value. Continue records whether it matched; Cancel dismisses the test."
@@ -34,5 +33,5 @@ final class Fixture: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = Fixture()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.run()

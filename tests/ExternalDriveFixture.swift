@@ -15,8 +15,7 @@ final class ExternalDriveFixture: NSObject, NSApplicationDelegate {
         let label = NSTextField(wrappingLabelWithString: "Waiting for macOS external-drive permission. This test only lists the drive root and does not read or modify files.")
         label.frame = NSRect(x: 20, y: 25, width: 380, height: 65)
         window.contentView?.addSubview(label)
-        window.center(); window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        window.center(); window.orderBack(nil)
         DispatchQueue.global(qos: .userInitiated).async {
             let result: [String: Any]
             do {
@@ -36,5 +35,5 @@ final class ExternalDriveFixture: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = ExternalDriveFixture()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.run()

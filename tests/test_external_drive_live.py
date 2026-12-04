@@ -45,7 +45,7 @@ def main():
                           "CFBundleExecutable": "DriveFixture", "CFBundlePackageType": "APPL"}, file)
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True, capture_output=True)
         output = root / "result.json"
-        subprocess.run(["open", "-n", str(app), "--args", "--volume", str(volume), "--result", str(output)], check=True)
+        subprocess.run(["open", "-g", "-n", str(app), "--args", "--volume", str(volume), "--result", str(output)], check=True)
         try:
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline and not output.exists():

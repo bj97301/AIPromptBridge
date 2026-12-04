@@ -135,6 +135,22 @@ struct AutoAllowTests {
         check(globalController.history.first?["rule"] as? String == "external_drive_access", "Global approvals record the matched rule in history")
         policy.disableAll()
         check(!policy.enabled && !policy.externalDrivesEnabled && !policy.hasActiveRules, "Pause and disable stop both automatic modes")
+        var delayedScan: (([String: Any]) -> Void)?
+        var asyncScans = 0; var asyncPresses = 0
+        policy.configure(enabled: true, appNames: ["Virtual Rideout"])
+        let asynchronous = AutoAllowController(policy: policy, scanAsync: { reply in
+            asyncScans += 1; delayedScan = reply
+        }, press: { _, reply in asyncPresses += 1; reply(["status": "delivered"]) },
+           canRun: { run }, canObserve: { observe })
+        asynchronous.tick(); asynchronous.tick()
+        check(asyncScans == 1 && asynchronous.status["scanning"] as? Bool == true,
+              "A delayed AX scan is single flight and status remains available")
+        observe = false
+        delayedScan?(["status": "ok", "dialogs": [dialog], "running_pids": [42], "coverage": []])
+        check(asyncPresses == 0 && asynchronous.history.isEmpty, "Pausing while AX is blocked discards its late result")
+        observe = true; asynchronous.tick(); policy.disableAll()
+        delayedScan?(["status": "ok", "dialogs": [dialog], "running_pids": [42], "coverage": []])
+        check(asyncPresses == 0, "Disabling rules while scanning prevents late approval")
         print("PASS: name persistence, rebuilt apps, OS attribution, button selection, input exclusion, history, pause, concurrency, closure, replay suppression, and native gates")
     }
 }
