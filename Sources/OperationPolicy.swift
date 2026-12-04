@@ -35,7 +35,9 @@ final class OperationPolicy {
         let op = request["op"] as? String ?? ""
         var capability: BridgeCapability?
         switch op {
-        case "press", "demo.press": capability = .buttons
+        case "press", "demo.press", "auto-allow.enable": capability = .buttons
+        case "auto-allow.external-drives":
+            if request["enabled"] as? Bool == true { capability = .buttons }
         case "fill", "demo.fill":
             let source = request["source"] as? String ?? "manual"
             guard source == "saved" || source == "manual",

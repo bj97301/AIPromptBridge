@@ -18,8 +18,15 @@ func failure(_ code: String, _ message: String, extra: JSON = [:]) -> JSON {
 
 func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+    guard axCopyValue(element, attribute, &value) == .success else { return nil }
     return value
+}
+
+func axCopyValue(_ element: AXUIElement, _ attribute: String, _ value: inout CFTypeRef?) -> AXError {
+    guard AXCallContext.prepare(element) else { return .cannotComplete }
+    let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    AXCallContext.record(error)
+    return error
 }
 
 func axString(_ element: AXUIElement, _ attribute: String) -> String {
@@ -41,13 +48,19 @@ func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
 
 func axActions(_ element: AXUIElement) -> [String] {
     var value: CFArray?
-    guard AXUIElementCopyActionNames(element, &value) == .success else { return [] }
+    guard AXCallContext.prepare(element) else { return [] }
+    let error = AXUIElementCopyActionNames(element, &value)
+    AXCallContext.record(error)
+    guard error == .success else { return [] }
     return value as? [String] ?? []
 }
 
 func axSettable(_ element: AXUIElement) -> Bool {
     var value = DarwinBoolean(false)
-    return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &value) == .success && value.boolValue
+    guard AXCallContext.prepare(element) else { return false }
+    let error = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &value)
+    AXCallContext.record(error)
+    return error == .success && value.boolValue
 }
 
 func axFrame(_ element: AXUIElement) -> JSON {
@@ -107,12 +120,18 @@ final class LocalServer {
             throw serverError("Cannot bind local socket")
         }
         let fd = listener
+        let clients = DispatchSemaphore(value: 4)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             while let self = self {
                 let client = accept(fd, nil, nil)
                 if client < 0 { if errno == EINTR { continue }; break }
-                // One bounded connection at a time limits resource use. UI work remains on the main queue.
-                self.receive(client)
+                // A slow scan must not monopolize the socket and hide status or
+                // prevent the user from disabling automatic approvals.
+                clients.wait()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { clients.signal() }
+                    self.receive(client)
+                }
             }
         }
     }

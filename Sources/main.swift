@@ -4,10 +4,27 @@ import Foundation
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let server = LocalServer()
-    let accessibility = AccessibilityController()
+    let accessibility = AccessibilityExecutor(label: "io.github.bj97301.aipromptbridge.manual-ax")
+    let automaticAccessibility = AccessibilityExecutor(label: "io.github.bj97301.aipromptbridge.automatic-ax")
+    let manualEpoch = RequestEpoch()
+    let automaticEpoch = RequestEpoch()
+    private var automaticAuthorization: Data?
     let capture = ScreenCapture()
     let consent = ConsentPolicy()
     let policy = OperationPolicy()
+    let autoAllowPolicy = AutoAllowPolicy()
+    lazy var autoAllow = AutoAllowController(policy: autoAllowPolicy,
+        scanAsync: { [unowned self] reply in automaticAccessibility.scanForAutoAllow(appNames: autoAllowPolicy.appNames, reply: reply) },
+        press: { [unowned self] request, reply in
+            refreshAuthorization()
+            guard consent.isAccepted, policy.denial(for: request) == nil, passwordRequests.pending == nil else {
+                reply(failure("operation_not_allowed", "Automatic approval is no longer authorized.")); return
+            }
+            automaticAccessibility.press(request, permitted: automaticEpoch.permit(), reply: reply)
+        },
+        canRun: { [unowned self] in consent.isAccepted && policy.allows(.buttons) && AXIsProcessTrusted() && passwordRequests.pending == nil },
+        canObserve: { [unowned self] in consent.isAccepted && AXIsProcessTrusted() })
+    var autoAllowWindow: AutoAllowWindowController?
     let passwordStore = KeychainPasswordStore()
     lazy var passwordRequests = PasswordRequests(policy: policy, store: passwordStore, consent: { [weak self] in self?.consent.isAccepted == true })
     var allowedActions: AllowedActionsController?
@@ -37,7 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         buildMenu()
         buildWindow()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refresh()
+            self?.autoAllow.tick()
+        }
+        RunLoop.main.add(timer!, forMode: .common)
         if !CommandLine.arguments.contains("--background") { showWindow() }
     }
 
@@ -48,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About AIPromptBridge", action: #selector(showWindow), keyEquivalent: "")
         appMenu.addItem(withTitle: "Allowed actions…", action: #selector(showAllowedActions), keyEquivalent: "").target = self
+        appMenu.addItem(withTitle: "Auto-allow & alert history…", action: #selector(showAutoAllow), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Install AI skill…", action: #selector(installSkill), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Report a bug…", action: #selector(reportBug), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
@@ -71,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "Open AIPromptBridge", action: #selector(showWindow), keyEquivalent: "")
         menu.addItem(withTitle: "Allowed actions…", action: #selector(showAllowedActions), keyEquivalent: "")
+        menu.addItem(withTitle: "Auto-allow & alert history…", action: #selector(showAutoAllow), keyEquivalent: "")
         menu.addItem(withTitle: "Install AI skill…", action: #selector(installSkill), keyEquivalent: "")
         menu.addItem(withTitle: "Show test dialog", action: #selector(showDemoFromUI), keyEquivalent: "")
         menu.addItem(withTitle: "Pause CLI access", action: #selector(pauseAccess), keyEquivalent: "")
@@ -213,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let buttons = NSStackView()
         buttons.spacing = 12
         buttons.addArrangedSubview(NSButton(title: "Allowed actions…", target: self, action: #selector(showAllowedActions)).withHelp(AppHelp.allowed))
+        buttons.addArrangedSubview(NSButton(title: "Auto-allow & history…", target: self, action: #selector(showAutoAllow)).withHelp(AppHelp.autoAllow))
         buttons.addArrangedSubview(NSButton(title: "Install AI skill…", target: self, action: #selector(installSkill)).withHelp(AppHelp.skills))
         return buttons
     }
@@ -228,6 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func pauseAccess() {
+        autoAllowPolicy.disableAll()
         consent.revoke()
         accessChanged()
         buildWindow()
@@ -255,16 +280,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refresh() {
+        refreshAuthorization()
         permissionLabel?.stringValue = "Accessibility: \(AXIsProcessTrusted() ? "enabled" : "needs setup")     Screen Recording: \(CGPreflightScreenCaptureAccess() ? "enabled" : "optional, not enabled")"
         passwordRequests.expire()
         if passwordRequests.pending == nil { passwordApproval?.dismiss(); passwordApproval = nil }
+        if autoAllowWindow?.window?.isVisible == true { autoAllowWindow?.refresh() }
+    }
+
+    func refreshAuthorization() {
+        let state: JSON = ["consent": consent.isAccepted, "buttons": policy.allows(.buttons),
+                           "pending_password": passwordRequests.pending != nil, "rules": autoAllowPolicy.status]
+        let snapshot = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+        if snapshot != automaticAuthorization {
+            automaticEpoch.invalidate()
+            automaticAuthorization = snapshot
+        }
     }
 
     func accessChanged() {
+        manualEpoch.invalidate(); automaticEpoch.invalidate()
         policy.invalidate()
         passwordRequests.invalidate()
         passwordApproval?.dismiss(); passwordApproval = nil
-        accessibility.invalidateTickets(); demoID = nil
+        accessibility.invalidateTickets(); automaticAccessibility.invalidateTickets(); demoID = nil
         refresh()
     }
 
@@ -274,6 +312,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         allowedActions?.refresh()
         allowedActions?.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func showAutoAllow() {
+        if autoAllowWindow == nil {
+            autoAllowWindow = AutoAllowWindowController(controller: autoAllow, changed: { [weak self] in self?.refresh() })
+        }
+        autoAllowWindow?.refresh()
+        autoAllowWindow?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -395,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func fill(_ request: JSON) -> JSON {
         do {
-            let target = try request["op"] as? String == "demo.fill" ? prepareDemoInput(request) : accessibility.preparePasswordInput(request)
+            let target = try prepareDemoInput(request)
             let result = passwordRequests.start(request, target: target)
             if result["status"] as? String == "approval_required", let pending = passwordRequests.pending {
                 passwordApproval = PasswordApprovalController(request: pending) { [weak self] allow in
@@ -409,6 +456,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         catch { return failure("invalid_request", "The password request could not be prepared.") }
     }
 
+    func fillExternal(_ request: JSON, reply: @escaping (JSON) -> Void) {
+        let permitted = manualEpoch.permit()
+        accessibility.prepareInput(request, permitted: permitted) { [weak self] result in
+            guard let self else { return }
+            guard permitted(), consent.isAccepted, policy.denial(for: request) == nil else {
+                reply(failure("operation_not_allowed", "Input authorization changed.")); return
+            }
+            switch result {
+            case .failure(let error as BridgeInputError): reply(error.response)
+            case .failure: reply(failure("invalid_request", "The password request could not be prepared."))
+            case .success(let target):
+                let response = passwordRequests.start(request, target: target)
+                refreshAuthorization()
+                if response["status"] as? String == "approval_required", let pending = passwordRequests.pending {
+                    passwordApproval = PasswordApprovalController(request: pending) { [weak self] allow in
+                        self?.passwordRequests.decide(pending.id, allow: allow)
+                    }
+                    passwordApproval?.showWindow(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                reply(response)
+            }
+        }
+    }
+
     var savedPasswordStatus: JSON {
         do { return ["saved": try passwordStore.isSaved(), "storage": "macos_keychain"] }
         catch { return ["saved": NSNull(), "storage": "macos_keychain", "status": "unavailable"] }
@@ -416,7 +488,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func handle(_ request: JSON, reply: @escaping (JSON) -> Void) {
         let op = request["op"] as? String ?? ""
-        if !["status", "open", "risks", "approval.result", "approval.cancel"].contains(op),
+        let disablingExternalDrives = op == "auto-allow.external-drives" && request["enabled"] as? Bool == false
+        if !["status", "open", "risks", "approval.result", "approval.cancel", "auto-allow.status", "auto-allow.disable"].contains(op), !disablingExternalDrives,
            !SkillCommands.operations.contains(op), !consent.isAccepted {
             reply(failure("acknowledgment_required", "Open AIPromptBridge, review the risk notice and license, and explicitly acknowledge them before using CLI controls.", extra: ["acknowledgment": consent.status]))
             return
@@ -427,6 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               "accessibility": AXIsProcessTrusted(), "screen_recording": CGPreflightScreenCaptureAccess(),
                               "acknowledgment": consent.status,
                               "allowed_operations": policy.status, "saved_password": savedPasswordStatus,
+                              "auto_allow": autoAllow.status,
                               "transport": "unix_socket", "socket": socketPath, "password_input": "write_only_supported_ax_fields"])
         case "open": showWindow(); reply(["status": "ok"])
         case "risks": reply(["status": "ok", "notice": consent.notice, "license": consent.license, "acknowledgment": consent.status])
@@ -436,10 +510,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let installer = SkillInstaller(payload: resources.appendingPathComponent("aipromptbridge-skill"), app: Bundle.main.bundleURL)
             reply(SkillCommands(installer: installer).handle(request))
-        case "apps": reply(accessibility.apps())
-        case "scan": reply(accessibility.scan(request))
-        case "press": accessibility.act(request, reply: reply)
-        case "fill", "demo.fill": reply(fill(request))
+        case "apps": accessibility.apps(reply: reply)
+        case "auto-allow.status": reply(["status": "ok", "auto_allow": autoAllow.status])
+        case "auto-allow.history": reply(["status": "ok", "alerts": autoAllow.history])
+        case "auto-allow.open": showAutoAllow(); reply(["status": "ok"])
+        case "auto-allow.external-drives":
+            guard let value = request["enabled"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+                reply(failure("invalid_request", "Choose true or false for external-drive approvals.")); return
+            }
+            autoAllowPolicy.setExternalDrivesEnabled(value.boolValue)
+            refresh()
+            reply(["status": "ok", "auto_allow": autoAllow.status])
+        case "auto-allow.enable", "auto-allow.remove", "auto-allow.disable":
+            if request["app_names"] != nil && !(request["app_names"] is [String]) {
+                reply(failure("invalid_request", "App names must be a list of displayed names.")); return
+            }
+            let names = request["app_names"] as? [String] ?? []
+            guard names.count <= 100, names.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 512 && !$0.contains("\n") && !$0.contains("\r") }) else {
+                reply(failure("invalid_request", "Choose up to 100 nonempty app names, at most 512 bytes each.")); return
+            }
+            var configured = autoAllowPolicy.appNames
+            if op == "auto-allow.enable" {
+                configured += names
+                guard !configured.isEmpty else {
+                    reply(failure("invalid_request", "Select an app with --app-name, such as 'Virtual Rideout'.")); return
+                }
+            } else if op == "auto-allow.remove" {
+                guard !names.isEmpty else { reply(failure("invalid_request", "Select an app name to remove.")); return }
+                let removed = Set(names.map { AutoAllowPolicy.normalized($0) })
+                configured.removeAll { removed.contains(AutoAllowPolicy.normalized($0)) }
+            }
+            if op == "auto-allow.disable" { autoAllowPolicy.disableAll() }
+            else { autoAllowPolicy.configure(enabled: op == "auto-allow.enable" || autoAllowPolicy.enabled, appNames: configured) }
+            refresh()
+            reply(["status": "ok", "auto_allow": autoAllow.status])
+        case "scan": accessibility.scan(request, reply: reply)
+        case "press": accessibility.press(request, permitted: manualEpoch.permit(), reply: reply)
+        case "fill": fillExternal(request, reply: reply)
+        case "demo.fill": reply(fill(request)); refreshAuthorization()
         case "capture": capture.capture(request, reply: reply)
         case "ocr": capture.ocr(request, reply: reply)
         case "demo.show": reply(showDemo(password: request["password"] as? Bool ?? true))
